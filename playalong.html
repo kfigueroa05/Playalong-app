@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Multi-Audio Play-Along</title>
+<style>
+body { font-family: system-ui, sans-serif; background:#f3f4f6; padding:24px; }
+.app { max-width:820px; margin:auto; background:white; padding:24px; border-radius:16px; box-shadow:0 10px 25px rgba(0,0,0,.1);}
+h1 { margin-bottom:10px; }
+button { padding:8px 14px; border-radius:10px; border:none; cursor:pointer; font-size:14px; }
+.controls button { margin-right:6px; }
+.play { background:#22c55e; color:white; }
+.pause { background:#facc15; }
+.stop { background:#ef4444; color:white; }
+.save { background:#6366f1; color:white; }
+.track { display:flex; justify-content:space-between; align-items:center; padding:12px; border:1px solid #e5e7eb; border-radius:12px; margin-top:10px; gap:10px; }
+.mute { background:#3b82f6; color:white; }
+.muted { background:#9ca3af; color:white; }
+.solo { background:#16a34a; color:white; }
+input[type=range]{ width:160px; }
+</style>
+</head>
+<body>
+<div class="app">
+<h1>Multi-Audio Play-Along</h1>
+<p><strong>Tip:</strong> Click Play once before uploading files.</p>
+<input type="file" id="fileInput" accept="audio/*" multiple />
+<div class="controls" style="margin:16px 0">
+  <button class="play" onclick="playAll()">Play</button>
+  <button class="pause" onclick="pauseAll()">Pause</button>
+  <button class="stop" onclick="stopAll()">Stop</button>
+  <button class="save" onclick="saveSession()">Save Session</button>
+  <input type="file" id="loadSession" accept=".json" style="display:none" />
+  <button class="save" onclick="document.getElementById('loadSession').click()">Load Session</button>
+</div>
+<div id="tracks"></div>
+</div>
+<script>
+let audioCtx;
+const tracks = [];
+let sources = {};
+let startTime = 0;
+let pauseOffset = 0;
+let playing = false;
+
+function ensureAudio(){
+  if(!audioCtx){ audioCtx = new (window.AudioContext||window.webkitAudioContext)(); }
+  if(audioCtx.state==='suspended'){ audioCtx.resume(); }
+}
+
+async function fileToBase64(file){
+  return new Promise((res,reject)=>{
+    const reader = new FileReader();
+    reader.onload = ()=>res(reader.result);
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+fileInput.addEventListener('change', async e => {
+  ensureAudio();
+  for(const file of e.target.files){
+    const arrayBuffer = await file.arrayBuffer();
+    const buffer = await audioCtx.decodeAudioData(arrayBuffer);
+    const base64 = await fileToBase64(file);
+    tracks.push({ id:crypto.randomUUID(), name:file.name, buffer, base64, muted:false, solo:false, volume:1 });
+  }
+  render();
+});
+
+function render(){
+  const container = document.getElementById('tracks');
+  container.innerHTML='';
+  tracks.forEach(t=>{
+    const div=document.createElement('div');
+    div.className='track';
+    div.innerHTML=`
+      <div style="flex:1">
+        <strong>${t.name}</strong><br/>
+        <input type="range" min="0" max="1" step="0.01" value="${t.volume}" oninput="setVolume('${t.id}',this.value)">
+      </div>
+      <div style="display:flex; gap:6px">
+        <button class="${t.muted?'muted':'mute'}" onclick="toggleMute('${t.id}')">Mute</button>
+        <button class="solo" onclick="toggleSolo('${t.id}')">Solo</button>
+      </div>`;
+    container.appendChild(div);
+  });
+}
+
+function playAll(){
+  ensureAudio();
+  if(playing||!tracks.length) return;
+  startTime = audioCtx.currentTime - pauseOffset;
+  const anySolo = tracks.some(t=>t.solo);
+  tracks.forEach(t=>{
+    const src = audioCtx.createBufferSource();
+    const gain = audioCtx.createGain();
+    src.buffer=t.buffer;
+    const mute = t.muted || (anySolo && !t.solo);
+    gain.gain.value = mute?0:t.volume;
+    src.connect(gain).connect(audioCtx.destination);
+    src.start(0,pauseOffset);
+    sources[t.id]={src,gain};
+  });
+  playing=true;
+}
+
+function pauseAll(){
+  if(!playing) return;
+  Object.values(sources).forEach(s=>s.src.stop());
+  pauseOffset = audioCtx.currentTime - startTime;
+  sources={}; playing=false;
+}
+
+function stopAll(){
+  Object.values(sources).forEach(s=>s.src.stop());
+  sources={}; pauseOffset=0; playing=false;
+}
+
+function toggleMute(id){
+  const t=tracks.find(x=>x.id===id);
+  t.muted=!t.muted;
+  updateGains();
+  render();
+}
+
+function toggleSolo(id){
+  const t=tracks.find(x=>x.id===id);
+  t.solo=!t.solo;
+  updateGains();
+  render();
+}
+
+function setVolume(id,val){
+  const t=tracks.find(x=>x.id===id);
+  t.volume=parseFloat(val);
+  updateGains();
+}
+
+function updateGains(){
+  const anySolo = tracks.some(t=>t.solo);
+  tracks.forEach(t=>{
+    if(sources[t.id]){
+      const mute = t.muted || (anySolo && !t.solo);
+      sources[t.id].gain.gain.value = mute?0:t.volume;
+    }
+  });
+}
+
+// SAVE session including audio
+function saveSession(){
+  const data = tracks.map(t=>({ name:t.name, muted:t.muted, solo:t.solo, volume:t.volume, base64:t.base64 }));
+  const blob = new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download='playalong-session.json';
+  a.click();
+}
+
+loadSession.addEventListener('change', async e => {
+  const file = e.target.files[0];
+  if(!file) return;
+  const data = JSON.parse(await file.text());
+  tracks.length=0;
+  ensureAudio();
+  for(const t of data){
+    const base64Response = await fetch(t.base64);
+    const arrayBuffer = await base64Response.arrayBuffer();
+    const buffer = await audioCtx.decodeAudioData(arrayBuffer);
+    tracks.push({ id:crypto.randomUUID(), name:t.name, buffer, base64:t.base64, muted:t.muted, solo:t.solo, volume:t.volume });
+  }
+  render();
+});
+</script>
+</body>
+</html>
